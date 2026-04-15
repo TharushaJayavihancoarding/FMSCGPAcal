@@ -35,6 +35,7 @@ import { YEAR_1_COMMON, DEPT_SPECIFIC } from './data/courses';
 import { Grade, Course } from './types';
 import { GoogleGenAI, Type } from "@google/genai";
 
+
 interface AnalysisData {
   predictedGpa: string;
   onTrackFor: string;
@@ -186,6 +187,51 @@ const App: React.FC = () => {
     return currentSnapshot !== lastAnalyzedSnapshot;
   }, [currentSnapshot, lastAnalyzedSnapshot]);
 
+  // Dual-key Gemini API call with automatic failover
+  const callGemini = async (apiKey: string, gradeList: string) => {
+    const ai = new GoogleGenAI({ apiKey });
+    const response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            predictedGpa: { type: Type.STRING },
+            onTrackFor: { type: Type.STRING },
+            highestPotentialClass: { type: Type.STRING },
+            strategy: { type: Type.STRING },
+            strength: { type: Type.STRING },
+            weakness: { type: Type.STRING },
+            criticalWarning: { type: Type.STRING },
+            interpretation: { type: Type.STRING },
+            decisionLogic: { type: Type.STRING },
+            scenarios: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  label: { type: Type.STRING },
+                  gpa: { type: Type.STRING },
+                  description: { type: Type.STRING }
+                },
+                required: ["label", "gpa", "description"]
+              }
+            }
+          },
+          required: ["predictedGpa", "onTrackFor", "highestPotentialClass", "strategy", "strength", "weakness", "interpretation", "decisionLogic", "scenarios"]
+        }
+      },
+      contents: [{ parts: [{ text: `System: Senior Consultant FMSC USJ. 
+Context: Prospectus 2025 Rules.
+Student Data: Dept:${currentDept?.name}, CurrGPA:${stats.gpa}, Grades:${gradeList}.
+Task: Brief analysis. Max accuracy. C- disqualifies First Class.` }] }],
+    });
+    const text = response.text;
+    if (!text) throw new Error("No response from model");
+    return JSON.parse(text);
+  };
+
   const generateAnalysis = async () => {
     const graded = userCourses.filter(c => c.grade && c.grade !== 'AB');
     if (graded.length === 0) {
@@ -199,9 +245,13 @@ const App: React.FC = () => {
       return;
     }
 
-    const apiKey = process.env.API_KEY;
-    if (!apiKey) {
-      alert("API key is not configured. Please add GEMINI_API_KEY to your .env.local file.");
+    const apiKeys = [
+      process.env.GEMINI_API_KEY_1,
+      process.env.GEMINI_API_KEY_2
+    ].filter(Boolean) as string[];
+
+    if (apiKeys.length === 0) {
+      alert("No API keys configured. Please add GEMINI_API_KEY_1 and GEMINI_API_KEY_2 to your .env.local file.");
       return;
     }
 
@@ -209,57 +259,39 @@ const App: React.FC = () => {
     setShowAnalysisModal(true);
 
     try {
-      const ai = new GoogleGenAI({ apiKey });
       // Token Optimization: Send only essential identifiers to save input costs
       const gradeList = graded.map(c => `${c.code}:${c.grade}`).join('|');
-      
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              predictedGpa: { type: Type.STRING },
-              onTrackFor: { type: Type.STRING },
-              highestPotentialClass: { type: Type.STRING },
-              strategy: { type: Type.STRING },
-              strength: { type: Type.STRING },
-              weakness: { type: Type.STRING },
-              criticalWarning: { type: Type.STRING },
-              interpretation: { type: Type.STRING },
-              decisionLogic: { type: Type.STRING },
-              scenarios: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    label: { type: Type.STRING },
-                    gpa: { type: Type.STRING },
-                    description: { type: Type.STRING }
-                  },
-                  required: ["label", "gpa", "description"]
-                }
-              }
-            },
-            required: ["predictedGpa", "onTrackFor", "highestPotentialClass", "strategy", "strength", "weakness", "interpretation", "decisionLogic", "scenarios"]
-          }
-        },
-        contents: [{ parts: [{ text: `System: Senior Consultant FMSC USJ. 
-Context: Prospectus 2025 Rules.
-Student Data: Dept:${currentDept?.name}, CurrGPA:${stats.gpa}, Grades:${gradeList}.
-Task: Brief analysis. Max accuracy. C- disqualifies First Class.` }] }],
-      });
 
-      const text = response.text;
-      if (!text) throw new Error("No response from model");
-      const data = JSON.parse(text);
+      let data = null;
+      let lastError: any = null;
+
+      // Try each API key in sequence — auto-failover on quota/rate errors
+      for (let i = 0; i < apiKeys.length; i++) {
+        try {
+          console.log(`Trying Gemini API Key ${i + 1}...`);
+          data = await callGemini(apiKeys[i], gradeList);
+          console.log(`Success with API Key ${i + 1}`);
+          break; // Success — stop trying
+        } catch (err: any) {
+          lastError = err;
+          const msg = err?.message || '';
+          const isRetryableError = msg.includes('429') || msg.includes('400') || msg.includes('quota') || msg.includes('exhausted') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('rate') || msg.includes('API_KEY_INVALID') || msg.includes('INVALID_ARGUMENT');
+          console.warn(`API Key ${i + 1} failed: ${msg}`);
+          if (isRetryableError && i < apiKeys.length - 1) {
+            console.log('Key failed — switching to next key...');
+            continue; // Try next key
+          }
+          throw err; // Non-quota error or last key — propagate
+        }
+      }
+
+      if (!data) throw lastError || new Error('All API keys failed');
       
       const enrichedData = { ...data, timestamp: Date.now(), isFallback: false };
       setAnalysis(enrichedData);
       setLastAnalyzedSnapshot(currentSnapshot);
     } catch (error: any) {
-      console.error('AI Forecast Error:', error);
+      console.error('AI Forecast Error (all keys exhausted):', error);
       // Fallback logic remains for UX resilience, but flagged as fallback
       setAnalysis({
         predictedGpa: stats.gpa,
