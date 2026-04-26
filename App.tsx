@@ -30,6 +30,7 @@ import {
   Circle,
   History
 } from 'lucide-react';
+import { Analytics } from '@vercel/analytics/react';
 import { DEPARTMENTS, GRADING_SCALE } from './constants';
 import { YEAR_1_COMMON, DEPT_SPECIFIC } from './data/courses';
 import { Grade, Course } from './types';
@@ -851,6 +852,7 @@ Task: Brief analysis. Max accuracy. C- disqualifies First Class.` }] }],
           </div>
         </div>
       </footer>
+      <Analytics />
     </div>
   );
 };
